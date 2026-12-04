@@ -28,7 +28,7 @@ function fixture(storage = new MemoryStorage()) {
     onAuthStateChange: callback => { listeners.push(callback); return { data: { subscription: { unsubscribe() {} } } }; },
     signOut: async () => ({ error: null })
   };
-  const context = vm.createContext({ console, URLSearchParams, setTimeout, crypto: webcrypto,
+  const context = vm.createContext({ console, URLSearchParams, setTimeout, structuredClone, crypto: webcrypto,
     document: { getElementById: () => null }, localStorage: storage });
   context.window = context;
   context.supabase = { createClient: () => ({ auth }) };
@@ -112,12 +112,14 @@ test('actual marking save is confirmed only by the matching returned row', async
 });
 
 test('uncertain writes retain immutable original intents and are not blindly replayed', async () => {
-  const f = fixture(); await f.app.loadAllData(); const before = f.calls.length;
+  const f = fixture(); await f.app.loadAllData();
   f.reply(async () => { throw Error('lost acknowledgement'); });
   await f.app.updateMarking('試', 4);
   const first = f.pending(A)[0];
+  assert.equal(f.app.user, null);
+  f.reply(undefined); await f.app.loadAllData();
   await f.app.updateMarking('試', 3);
-  assert.equal(f.calls.length - before, 1); assert.equal(f.pending(A).length, 2);
+  assert.equal(f.calls.filter(call => call.init.method === 'POST').length, 1); assert.equal(f.pending(A).length, 2);
   assert.equal(f.pending(A)[0].id, first.id);
   assert.equal(f.pending(A)[0].operation.body.marking, 4);
   assert.equal(f.app.markings['試'], 2);
@@ -162,7 +164,7 @@ if (japanese) {
     f.change(B); await f.app.loadAllData(); await f.app.restoreHeldWork();
     assert.equal(f.app.canvasImageData, null);
     f.change(A); await f.app.loadAllData(); await f.app.restoreHeldWork();
-    assert.equal(f.app.canvasImageData, ink); assert.equal(f.app.srsAnswers, answers);
+    assert.equal(f.app.canvasImageData, ink); assert.deepEqual(f.app.srsAnswers, answers);
   });
 
   test('a new story draft is not cleared by acknowledgement of the earlier draft', async () => {
@@ -176,11 +178,12 @@ if (japanese) {
   });
 
   test('uncertain SRS log retains original result and cannot dispatch a duplicate', async () => {
-    const f = fixture(); await f.app.loadAllData(); const before = f.calls.length;
+    const f = fixture(); await f.app.loadAllData();
     f.reply(async () => { throw Error('lost acknowledgement'); });
     await f.app.saveSRSMistake({ kanji: '試' }, 'writing', null);
+    f.reply(undefined); await f.app.loadAllData();
     await f.app.saveSRSMistake({ kanji: '試' }, 'writing', null);
-    assert.equal(f.calls.length - before, 1); assert.equal(f.pending(A).length, 2);
+    assert.equal(f.calls.filter(call => call.init.method === 'POST').length, 1); assert.equal(f.pending(A).length, 2);
     assert.equal(f.pending(A)[0].operation.table, 'japanese_daily_test_log');
   });
 }
@@ -189,3 +192,117 @@ test('reachable source has no direct SDK data calls or bare-key fallback', () =>
   assert.doesNotMatch(html, /(?:supabase|sb)\s*\.\s*(?:from|rpc)\s*\(/);
   assert.match(html, /supabase-js@2\.120\.0/);
 });
+
+test('silent account switch during a write holds old private state even without an Auth event', async () => {
+  const f = fixture(); await f.app.loadAllData();
+  f.reply(async (_url, init) => {
+    f.session = { user: user(B), access_token: 'fixture-token-b' }; f.verified = user(B);
+    return new Response(`[${init.body}]`);
+  });
+  await f.app.updateMarking('試', 4);
+  assert.equal(f.app.user, null); assert.equal((f.app.vocabulary || f.app.data).length, 0);
+  assert.equal(f.pending(A).length, 1); assert.equal(f.pending(B).length, 0);
+});
+
+if (japanese) {
+  test('repeated blank account boundaries cannot hide the earlier recoverable handwriting', async () => {
+    const f = fixture(); await f.app.loadAllData();
+    const ink = { originalInk: true }; f.app.canvasImageData = ink;
+    f.change(null); f.change(A); await f.app.loadAllData();
+    f.change(null); f.change(A); await f.app.loadAllData();
+    await f.app.restoreHeldWork();
+    assert.equal(f.app.canvasImageData, ink); assert.equal(f.app.retainedWork.length, 1);
+  });
+
+  test('retained SRS configuration is a snapshot and restores its original test semantics', async () => {
+    const f = fixture(); await f.app.loadAllData();
+    f.app.srsConfig.testType = 'writing'; f.app.srsConfig.markingCounts[1] = 7;
+    f.app.srsView = 'test'; f.app.srsWords = [{ kanji: 'original' }]; f.app.selectedLevel = 'N2';
+    f.change(B); await f.app.loadAllData();
+    f.app.srsConfig.testType = 'kanji_to_hiragana'; f.app.srsConfig.markingCounts[1] = 0;
+    f.change(A); await f.app.loadAllData(); await f.app.restoreHeldWork();
+    assert.equal(f.app.srsConfig.testType, 'writing'); assert.equal(f.app.srsConfig.markingCounts[1], 7);
+    assert.equal(f.app.selectedLevel, 'N2');
+    f.app.srsWords.push({ kanji: 'new' });
+    assert.equal(f.app.retainedWork.find(item => item.owner === A).state.srsWords.length, 1);
+  });
+
+  test('restoring an older sheet also retains the current same-owner handwriting', async () => {
+    const f = fixture(); await f.app.loadAllData(); const older = { older: true }, newer = { newer: true };
+    f.app.canvasImageData = older; f.change(null); f.change(A); await f.app.loadAllData();
+    f.app.canvasImageData = newer; await f.app.restoreHeldWork();
+    assert.equal(f.app.canvasImageData, older);
+    assert.ok(f.app.retainedWork.some(item => item.owner === A && item.state.canvasImageData === newer));
+  });
+
+  test('a mismatched story-alert acknowledgement cannot settle or discard its original comment', async () => {
+    const f = fixture(); await f.app.loadAllData();
+    f.app.storyAlertTarget = { kanji: '試', source: 'fixture' }; f.app.storyAlertComment = 'original comment';
+    f.reply(async (_url, init) => new Response(JSON.stringify([{ ...JSON.parse(init.body), comment: 'wrong', alert_type: 'other' }])));
+    await f.app.submitStoryAlert();
+    assert.equal(f.pending(A).length, 1); assert.equal(f.pending(A)[0].operation.body.comment, 'original comment');
+    assert.equal(f.app.user, null);
+    f.reply(undefined); await f.app.loadAllData(); await f.app.restoreHeldWork();
+    assert.equal(f.app.storyAlertComment, 'original comment'); assert.ok(f.app.storyAlertTarget);
+  });
+
+  test('an SRS acknowledgement must match the original test kind, date and outcome', async () => {
+    const f = fixture(); await f.app.loadAllData();
+    f.reply(async (_url, init) => new Response(JSON.stringify([{ ...JSON.parse(init.body), test_type: 'other', is_correct: true }])));
+    await f.app.saveSRSMistake({ kanji: '試' }, 'writing', null);
+    assert.equal(f.pending(A).length, 1); assert.equal(f.pending(A)[0].operation.body.test_type, 'writing');
+    assert.equal(f.pending(A)[0].operation.body.is_correct, false); assert.equal(f.app.user, null);
+  });
+
+  function canvasLifecycle(f) {
+    let currentCanvas = null;
+    const timers = [];
+    function newCanvas() {
+      const canvas = { pixels: null, parentElement: { getBoundingClientRect: () => ({ width: 120 }) }, addEventListener() {} };
+      let width = 120, height = 180;
+      Object.defineProperties(canvas, {
+        width: { get: () => width, set: value => { width = value; canvas.pixels = null; } },
+        height: { get: () => height, set: value => { height = value; canvas.pixels = null; } }
+      });
+      canvas.getContext = () => ({
+        getImageData: () => canvas.pixels,
+        putImageData: image => { canvas.pixels = image; }, clearRect: () => { canvas.pixels = null; }
+      });
+      return canvas;
+    }
+    const main = { set innerHTML(html) { currentCanvas = html.includes('writingCanvas') ? newCanvas() : null; } };
+    f.context.document.getElementById = id => id === 'app' ? main : id === 'writingCanvas' ? currentCanvas : null;
+    f.context.setTimeout = fn => { timers.push(fn); return timers.length; };
+    for (const name of ['renderHeader', 'renderTabs', 'renderStoryOverlay', 'renderStoryAlertForm']) f.app[name] = () => '';
+    f.app.renderLogin = () => '<p>Signed out</p>'; f.app.attachEventListeners = () => {};
+    f.app.renderContent = () => f.app.studyView === 'flashcard' ? '<canvas id="writingCanvas"></canvas>' : '';
+    f.app.render = f.context.AppClass.prototype.render;
+    f.app.currentTab = 'study'; f.app.studyView = 'flashcard'; f.app.selectedTestType = 'writing';
+    return { timers, canvas: () => currentCanvas, draw(image) { currentCanvas.pixels = image; } };
+  }
+
+  test('late marking success and local failure preserve newer ink through the actual render/canvas lifecycle', async () => {
+    for (const outcome of ['success', 'local-failure']) {
+      const f = fixture(); await f.app.loadAllData(); const ui = canvasLifecycle(f);
+      f.app.render(); ui.timers.shift()();
+      f.reply(async (_url, init) => new Response(`[${init.body}]`));
+      if (outcome === 'local-failure') f.storage.setItem = () => { throw Error('quota'); };
+      const saving = f.app.updateMarking('試', 4);
+      const ink = { laterWord: outcome }; f.app.currentIndex = 1; ui.draw(ink);
+      await saving;
+      assert.equal(f.app.canvasImageData, ink);
+      while (ui.timers.length) ui.timers.shift()();
+      assert.equal(ui.canvas().pixels, ink);
+    }
+  });
+
+  test('a queued old-account canvas initializer cannot clear the later account drawing', async () => {
+    const f = fixture(); await f.app.loadAllData(); const ui = canvasLifecycle(f);
+    f.app.render(); const oldCallback = ui.timers.shift();
+    f.change(B); await f.app.loadAllData();
+    f.app.currentTab = 'study'; f.app.studyView = 'flashcard'; f.app.selectedTestType = 'writing'; f.app.render();
+    while (ui.timers.length) ui.timers.shift()();
+    const ink = { laterAccount: true }; ui.draw(ink); oldCallback();
+    assert.equal(ui.canvas().pixels, ink);
+  });
+}

@@ -32,7 +32,7 @@ export function createLegacyAccess({ client, publicKey, resources, namespace,
     } catch (error) {
       // A denial may arrive without an Auth event. Do not let an older failed
       // operation clear a newer account's independently verified presentation.
-      if (generation === started && /^TECHNICAL_(?:SIGN_IN_REQUIRED|SESSION_|VERIFICATION_FAILED|REQUEST_REJECTED|READ_UNAVAILABLE)/.test(error.code || ''))
+      if (generation === started && /^TECHNICAL_(?:SIGN_IN_REQUIRED|SESSION_|VERIFICATION_FAILED|REQUEST_REJECTED|READ_UNAVAILABLE|WRITE_UNCONFIRMED)/.test(error.code || ''))
         invalidate({ reason: error.code });
       throw error;
     } finally { if (lease) api.release(lease); }
