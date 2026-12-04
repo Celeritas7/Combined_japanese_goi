@@ -8,10 +8,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
+      # Historical Scrap gitlinks have no .gitmodules URLs. Fetch the public
+      # candidate directly so checkout's credential-cleanup submodule walk does
+      # not fail. No token, recursive fetch, or archived source change is needed.
+      - name: Fetch exact public candidate without submodules or credentials
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -c submodule.recurse=false fetch --no-recurse-submodules --depth=1 origin "$EXPECTED_HEAD"
+          git -c submodule.recurse=false checkout --detach "$EXPECTED_HEAD"
       - uses: actions/setup-node@v4
         with:
           node-version: '24'

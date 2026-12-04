@@ -24,7 +24,7 @@ An uncertain response retains the original intent. A further action on the same 
 
 `node --test ol3c/compatibility.test.mjs` passes **11 actual-source fixture checks**. The test extracts and executes the real page class with fictional Auth/HTTP, covering the complete read chain, original payloads, no signed-out dispatch, no-event rejection, silent account switching, delayed response fencing, confirmed versus uncertain writes, local storage failure and two-tab preservation. The shared canonical transport's independent tests remain in KG. The Japanese page additionally checks retained handwriting/results, original-owner restore, newer story drafts and non-replayed log inserts.
 
-PR-only CI repeats the actual-source suite at the exact proposed head. No test contacts Technical, Google or another hosted provider. These fixtures do not prove OAuth callback acceptance, current server grants, actual browser/device updates or private Storage byte delivery.
+PR-only CI repeats the actual-source suite at the exact proposed head. The base repository contains historical `Scrap/N1_goi` and `Scrap/N3_goi` gitlinks without `.gitmodules` URLs, which breaks the standard checkout action's credential-cleanup submodule walk. CI therefore fetches the exact public commit without credentials or submodules; the historical gitlinks remain unchanged. No test contacts Technical, Google or another hosted provider. These fixtures do not prove OAuth callback acceptance, current server grants, actual browser/device updates or private Storage byte delivery.
 
 ## Coordinated holds
 
