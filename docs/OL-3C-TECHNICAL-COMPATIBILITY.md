@@ -31,3 +31,44 @@ PR-only CI repeats the actual-source suite at the exact proposed head. The base 
 Private trusted identities and public/reference classification remain separate owner decisions. Exact object grants/RLS, views/routines/sequences/default privileges, deployed-source inventory, original-owner compatibility and the eventual coordinated rollback must be approved and rehearsed before enforcement. Existing deployed access is unchanged by this candidate.
 
 Branch-specific `vercel.json` disables this branch's Git deployment. Publication commits carry `[CF-Pages-Skip]`. These controls are repository-preparation safeguards, not approval to merge, deploy or activate friend access.
+
+## Legacy source contract and alternative route preparation
+
+The original Process schema is historical setup material, not a migration
+instruction. In particular it contains destructive DROP statements and its
+original marking key is `(user_id, word_id)`, whereas the actual page and its
+later historical copy use `(user_id, kanji)`. Recreating that schema is not an
+appropriate compatibility fix.
+
+The existing runtime imports only the immutable legacy route profile from
+`ol3c/goi-routes.mjs`. The proposed prefixed profile uses the relation names
+already referenced by the companion Japanese Study candidate, preserving the
+actual GOI fields, page-to-week transformation, UID filter, kanji marking key
+and returned-row acknowledgement. It is exercised only by isolated fixtures;
+there is no runtime selection, anonymous retry, automatic fallback, generic
+mapping or migration of old intent bytes. A missing relation produces a clear
+source-unavailable hold rather than suggesting another Google sign-in is a
+schema repair. It does not reveal private rows or activate the alternative.
+
+Matching names and compatible column/unique-key shapes cannot establish that
+two collections are the same dataset, that original marking identities should
+be shared, or that editing a GOI mark should change another application's
+mark. Those semantic and original-owner decisions remain private review
+requirements before changing the active profile. No public-content or trusted
+identity classification is inferred. Do not run the historical schema or
+rewrite existing data.
+
+The retained intent scan now treats unreadable original-owner receipts and
+invalid acknowledgement pairs as unresolved, preserves original bytes, and
+prevents new mutation dispatch until reconciliation. A new proposal is still
+retained. An old-profile unresolved marking also holds the same marking in the
+proposed profile because its semantic target and owner partition have not
+changed. No mutation can be made for an unloaded collection or absent word.
+Other owners' retained work is not read or reassigned. The local journal is
+still not a database transaction or a cross-tab locking protocol.
+
+New actual-page regressions cover both profiles, missing sources at either
+read step, exact original request shape, held old-profile retries, corrupt
+intent/acknowledgement preservation, and unloaded/unknown-word write denial.
+All Auth and HTTP are fictional. No production route is changed by the
+candidate or its tests.

@@ -46,13 +46,15 @@
 
   <script type="module">
     import { createLegacyAccess } from './ol3c/technical-client.mjs';
+    // Keep the original route profile until the separate private mapping review.
+    import { LEGACY_GOI_ROUTES as goiRoutes, goiResources } from './ol3c/goi-routes.mjs';
     // ===== SUPABASE CONFIG =====
     const SUPABASE_URL = 'https://ulgrfumbwjovbjzjiems.supabase.co';
     const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InVsZ3JmdW1id2pvdmJqemppZW1zIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjczNzIyNjcsImV4cCI6MjA4Mjk0ODI2N30.ix5Vh4Y3GXNbQbzVtTD_WSko0L3cr5q_eCnTuDEMh7M';
     const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
     const access = createLegacyAccess({ client: supabase, publicKey: SUPABASE_ANON_KEY, namespace: 'combined-goi',
-      resources: { vocabulary: ['GET'], user_markings: ['GET','POST'] },
-      onInvalidate: () => window.app?.holdTechnical() });
+      resources: goiResources(goiRoutes),
+      onInvalidate: detail => window.app?.holdTechnical(detail) });
     
     // ===== LEVEL COLORS =====
     const LEVEL_COLORS = {
@@ -120,12 +122,14 @@
         await this.loadAllData();
       }
 
-      holdTechnical() {
+      holdTechnical(detail = {}) {
         this.accessEpoch++;
         this.user = null; this.data = []; this.markings = {};
         this.selectedWord = null; this.selectedLevel = null;
         this.dataLoaded = false; this.loading = false; this.syncing = false;
-        this.accessMessage = 'Study access changed. Sign in again. Pending edits remain on this device.';
+        this.accessMessage = detail.status === 404
+          ? 'The existing study source is unavailable. Its data route needs review; signing in again cannot restore a missing source. Pending edits remain on this device. No alternate collection was used.'
+          : 'Study access changed. Sign in again. Pending edits remain on this device.';
         this.render();
       }
 
@@ -151,11 +155,11 @@
           const result = await access.run(this.user?.id || null, async scope => {
             let rows = [];
             for (let offset = 0;; offset += 1000) {
-              const { data } = await scope.request('vocabulary', { query: `select=*&order=id&offset=${offset}&limit=1000` });
+              const { data } = await scope.request(goiRoutes.vocabulary, { query: `select=*&order=id&offset=${offset}&limit=1000` });
               rows.push(...data);
               if (data.length < 1000) break;
             }
-            const { data: markings } = await scope.request('user_markings', {
+            const { data: markings } = await scope.request(goiRoutes.markings, {
               query: `select=kanji,marking&user_id=eq.${scope.uid}` });
             return { rows, markings };
           });
@@ -166,8 +170,8 @@
             weekDayLabel: getWeekDay(row.page_no).label, week: getWeekDay(row.page_no).week, day: getWeekDay(row.page_no).day }));
           this.markings = Object.fromEntries(result.value.markings.map(row => [row.kanji, row.marking]));
           this.dataLoaded = true; this.accessMessage = '';
-        } catch {
-          if (epoch === this.accessEpoch) this.holdTechnical();
+        } catch (error) {
+          if (epoch === this.accessEpoch) this.holdTechnical(error);
         } finally {
           if (epoch === this.accessEpoch) { this.loading = false; this.syncing = false; this.render(); }
         }
@@ -178,11 +182,11 @@
 
       async updateMarking(kanji, marking) {
         const owner = this.user?.id, epoch = this.accessEpoch;
-        if (!owner) return;
+        if (!owner || !this.dataLoaded || !this.data.some(row => row.kanji === kanji)) return;
         const body = { user_id: owner, kanji, marking, updated_at: new Date().toISOString() };
         try {
           const result = await access.mutate(owner, { target: `marking:${kanji}`,
-            table: 'user_markings', method: 'POST', query: 'on_conflict=user_id,kanji', body,
+            table: goiRoutes.markings, method: 'POST', query: 'on_conflict=user_id,kanji', body,
             prefer: 'resolution=merge-duplicates,return=representation' },
             rows => Array.isArray(rows) && rows.length === 1 && rows[0].user_id === owner && rows[0].kanji === kanji && rows[0].marking === marking);
           if (result.current() && epoch === this.accessEpoch && this.user?.id === owner) {

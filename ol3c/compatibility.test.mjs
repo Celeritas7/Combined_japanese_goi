@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
 import { createLegacyAccess } from './technical-client.mjs';
+import { LEGACY_GOI_ROUTES, PROPOSED_PREFIXED_GOI_ROUTES, goiResources } from './goi-routes.mjs';
 
 const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 const japanese = html.includes('class JLPTStudyApp');
@@ -19,7 +20,7 @@ class MemoryStorage {
   getItem(key) { return this.values.get(key) ?? null; }
   setItem(key, value) { this.values.set(key, String(value)); }
 }
-function fixture(storage = new MemoryStorage()) {
+function fixture(storage = new MemoryStorage(), profile = LEGACY_GOI_ROUTES) {
   let current = { user: user(A), access_token: 'fixture-token-a' }, verified = user(A), reply;
   const listeners = [], calls = [], verifies = [];
   const auth = {
@@ -29,7 +30,7 @@ function fixture(storage = new MemoryStorage()) {
     signOut: async () => ({ error: null })
   };
   const context = vm.createContext({ console, URLSearchParams, setTimeout, structuredClone, crypto: webcrypto,
-    document: { getElementById: () => null }, localStorage: storage });
+    document: { getElementById: () => null }, localStorage: storage, goiRoutes: profile, goiResources });
   context.window = context;
   context.supabase = { createClient: () => ({ auth }) };
   context.createLegacyAccess = options => createLegacyAccess({ ...options, storage,
@@ -38,12 +39,13 @@ function fixture(storage = new MemoryStorage()) {
       if (reply) return reply(url, init);
       const table = new URL(url).pathname.split('/').at(-1);
       const rows = init.method === 'POST' ? [JSON.parse(init.body)] : init.method === 'DELETE' ? [] :
-        table === wordTable ? [{ id: 1, kanji: '試', hiragana: 'し', page_no: 12 }] :
-        table === markingTable ? [{ kanji: '試', marking: 2 }] : [];
+        table === (japanese ? wordTable : profile.vocabulary) ? [{ id: 1, kanji: '試', hiragana: 'し', page_no: 12 }] :
+        table === (japanese ? markingTable : profile.markings) ? [{ kanji: '試', marking: 2 }] : [];
       return new Response(JSON.stringify(rows));
     } });
   const source = [...html.matchAll(/<script type="module">([\s\S]*?)<\/script>/g)][0][1]
     .replace(/import \{ createLegacyAccess \} from '[^']+';/, '')
+    .replace(/import \{ LEGACY_GOI_ROUTES as goiRoutes, goiResources \} from '[^']+';/, '')
     .replace(/window\.app = new (\w+)\(\);/, 'window.AppClass = $1;');
   vm.runInContext(source, context);
   const originalInit = context.AppClass.prototype.init;
@@ -306,3 +308,94 @@ if (japanese) {
     assert.equal(ui.canvas().pixels, ink);
   });
 }
+
+
+// The alternate source is intentionally a fixture-only profile. The actual
+// entrypoint keeps the original route until a separately approved mapping.
+test('active entrypoint keeps only the original route profile; no alternate fallback', () => {
+  assert.match(html, /import \{ LEGACY_GOI_ROUTES as goiRoutes, goiResources \}/);
+  assert.doesNotMatch(html, /PROPOSED_PREFIXED_GOI_ROUTES/);
+  assert.throws(() => goiResources({ vocabulary: 'vocabulary', markings: 'user_markings' }));
+});
+
+test('proposed prefixed route profile preserves the actual page load and exact marking contract', async () => {
+  const f = fixture(new MemoryStorage(), PROPOSED_PREFIXED_GOI_ROUTES);
+  await f.app.loadAllData();
+  assert.equal(f.app.dataLoaded, true);
+  assert.equal(f.app.data[0].week, 1);
+  assert.equal(f.app.markings['試'], 2);
+  await f.app.updateMarking('試', 4);
+  assert.deepEqual(f.calls.map(c => new URL(c.url).pathname.split('/').at(-1)),
+    ['japanese_vocabulary', 'japanese_user_markings', 'japanese_user_markings']);
+  const write = f.calls.at(-1);
+  assert.equal(new URL(write.url).searchParams.get('on_conflict'), 'user_id,kanji');
+  const body = JSON.parse(write.init.body);
+  assert.deepEqual(Object.keys(body).sort(), ['kanji', 'marking', 'updated_at', 'user_id']);
+  assert.equal(body.user_id, A); assert.equal(body.kanji, '試'); assert.equal(body.marking, 4);
+  assert.equal(f.app.markings['試'], 4);
+  assert.equal(f.pending(A).length, 0);
+});
+
+test('missing original vocabulary or marking relation does not retry under another profile', async () => {
+  for (const missing of [LEGACY_GOI_ROUTES.vocabulary, LEGACY_GOI_ROUTES.markings]) {
+    const f = fixture();
+    f.reply(async url => new URL(url).pathname.endsWith('/' + missing)
+      ? new Response(null, { status: 404 })
+      : new Response(JSON.stringify([{ id: 1, kanji: '試', page_no: 12 }])));
+    await f.app.loadAllData();
+    assert.equal(f.app.user, null); assert.equal(f.app.dataLoaded, false);
+    assert.equal(f.app.data.length, 0);
+    assert.match(f.app.accessMessage, /source is unavailable/);
+    assert.match(f.app.accessMessage, /No alternate collection was used/);
+    assert.ok(f.calls.every(c => !new URL(c.url).pathname.includes('/japanese_')));
+    const before = f.calls.length;
+    await f.app.updateMarking('試', 4);
+    assert.equal(f.calls.length, before);
+  }
+});
+
+test('unresolved original-profile edits cannot be replayed by the proposed profile', async () => {
+  const storage = new MemoryStorage();
+  const first = fixture(storage); await first.app.loadAllData();
+  first.reply(async () => { throw Error('lost acknowledgement'); });
+  await first.app.updateMarking('試', 3);
+  const original = first.pending(A)[0], key = 'ol3c-combined-goi-intent:' + A + ':' + original.id;
+  const raw = storage.getItem(key);
+  const alternate = fixture(storage, PROPOSED_PREFIXED_GOI_ROUTES); await alternate.app.loadAllData();
+  const before = alternate.calls.length;
+  await alternate.app.updateMarking('試', 4);
+  assert.equal(alternate.calls.length, before);
+  assert.equal(storage.getItem(key), raw);
+  assert.equal(alternate.pending(A).length, 2);
+  assert.equal(alternate.app.markings['試'], 2);
+});
+
+test('malformed original-owner intent or acknowledgement holds new writes without altering evidence', async () => {
+  for (const mode of ['intent', 'ack']) {
+    const storage = new MemoryStorage(), f = fixture(storage);
+    await f.app.loadAllData();
+    const id = 'fixture-prior';
+    const key = 'ol3c-combined-goi-intent:' + A + ':' + id;
+    const raw = mode === 'intent' ? '{incomplete' : JSON.stringify({
+      version: 1, id, owner: A, operation: { target: 'marking:試', table: 'user_markings', method: 'POST' }
+    });
+    storage.setItem(key, raw);
+    if (mode === 'ack') storage.setItem(key + ':ack', '{"id":"unrelated"}');
+    const before = f.calls.length;
+    await f.app.updateMarking('試', 4);
+    assert.equal(f.calls.length, before);
+    assert.equal(storage.getItem(key), raw);
+    if (mode === 'ack') assert.equal(storage.getItem(key + ':ack'), '{"id":"unrelated"}');
+    assert.ok(f.pending(A).some(item => item.operation.body?.marking === 4));
+    assert.equal(f.app.markings['試'], 2);
+  }
+});
+
+test('an unknown word or incomplete collection cannot dispatch a marking', async () => {
+  const f = fixture(); await f.app.loadAllData();
+  const before = f.calls.length;
+  await f.app.updateMarking('未読', 4);
+  f.app.dataLoaded = false;
+  await f.app.updateMarking('試', 4);
+  assert.equal(f.calls.length, before);
+});
