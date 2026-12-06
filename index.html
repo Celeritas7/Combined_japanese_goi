@@ -65,6 +65,8 @@
     };
     
     // ===== MARKING CATEGORIES =====
+    // Display-only category; never use this value in a stored rating or mutation.
+    const HELD_MARKING = 6;
     const MARKING_CATEGORIES = {
       0: { label: 'Not marked', color: 'bg-gray-100 text-gray-600', border: 'border-gray-200', icon: '○' },
       1: { label: 'Monthly Review', color: 'bg-emerald-100 text-emerald-700', border: 'border-emerald-400', icon: '✓' },
@@ -72,6 +74,7 @@
       3: { label: "Can't write", color: 'bg-orange-100 text-orange-700', border: 'border-orange-400', icon: '✍' },
       4: { label: 'Understand but cannot use', color: 'bg-pink-100 text-pink-700', border: 'border-pink-400', icon: '🤔' },
       5: { label: "Don't know at all", color: 'bg-red-200 text-red-800', border: 'border-red-500', icon: '❌' },
+      [HELD_MARKING]: { label: 'Legacy marking held', color: 'bg-amber-100 text-amber-900', border: 'border-amber-500', icon: '!' },
     };
     
     // ===== PAGE TO WEEK/DAY MAPPING =====
@@ -116,9 +119,15 @@
     const studyVocabularyKey = row => row &&
       (Number.isSafeInteger(row.id) || typeof row.id === 'string' && row.id.length > 0)
         ? String(row.id) : null;
+    const standardMarking = value => Number.isInteger(value) && value >= 0 && value <= 5;
+    // An authenticated, uniquely keyed historical scalar is still evidence.
+    // Preserve its exact value even when today's UI cannot classify it.
+    // Missing fields, malformed objects and wrong owners remain hard failures.
     const studyMarkingKey = (row, owner) => row && row.user_id === owner &&
       typeof row.kanji === 'string' && row.kanji.length > 0 &&
-      Number.isInteger(row.marking) && row.marking >= 0 && row.marking <= 5 ? row.kanji : null;
+      Object.hasOwn(row,'marking') &&
+      (row.marking === null || Number.isFinite(row.marking) ||
+        typeof row.marking === 'string' || typeof row.marking === 'boolean') ? row.kanji : null;
 
     class JLPTVocabApp {
       constructor() {
@@ -219,7 +228,11 @@
 
       async updateMarking(kanji, marking) {
         const owner = this.user?.id, epoch = this.accessEpoch;
-        if (!owner || !this.dataLoaded || !this.data.some(row => row.kanji === kanji)) return;
+        if (!owner || !this.dataLoaded || !this.data.some(row => row.kanji === kanji) || !standardMarking(marking)) return;
+        if (this.isHeldMarking(kanji)) {
+          this.accessMessage = 'Legacy marking retained unchanged; this word needs separate rating review.';
+          this.render(); return;
+        }
         const body = { user_id: owner, kanji, marking, updated_at: new Date().toISOString() };
         try {
           const result = await access.mutate(owner, { target: `marking:${kanji}`,
@@ -238,8 +251,13 @@
       }
 
       // Helper to get marking for a word (by kanji)
+      isHeldMarking(kanji) {
+        return Object.hasOwn(this.markings, kanji) && !standardMarking(this.markings[kanji]);
+      }
+
       getMarking(word) {
-        return this.markings[word.kanji] || 0;
+        if (this.isHeldMarking(word.kanji)) return HELD_MARKING;
+        return Object.hasOwn(this.markings, word.kanji) ? this.markings[word.kanji] : 0;
       }
       
       // ===== FILTERING =====
@@ -261,7 +279,7 @@
           
           const wordMarking = this.getMarking(word);
           if (this.filterMarking !== null && wordMarking !== this.filterMarking) return false;
-          if (this.showMarkedOnly && wordMarking === 0) return false;
+          if (this.showMarkedOnly && (!standardMarking(wordMarking) || wordMarking === 0)) return false;
           
           return true;
         });
@@ -285,7 +303,7 @@
         filtered.forEach(w => {
           const m = this.getMarking(w);
           stats.byMark[m]++;
-          if (m > 0) stats.marked++;
+          if (standardMarking(m) && m > 0) stats.marked++;
         });
         
         return stats;
@@ -299,7 +317,9 @@
         if (status) {
           let retained = false;
           try { retained = this.user && access.pending(this.user.id).length > 0; } catch {}
-          status.textContent = this.accessMessage || (retained ? 'Pending edits are retained on this device for review.' : '');
+          const held = this.user ? Object.values(this.markings).filter(value=>!standardMarking(value)).length : 0;
+          status.textContent = [this.accessMessage || (retained ? 'Pending edits are retained on this device for review.' : ''),
+            held ? held + ' legacy marking record(s) retained unchanged; held ratings are excluded from normal categories and cannot be edited here.' : ''].filter(Boolean).join(' ');
         }
         const app = document.getElementById('app');
         
@@ -645,7 +665,7 @@
                   </div>
                   <div class="flex gap-1">
                     ${[1,2,3,4,5].map(mk => `
-                      <button onclick="event.stopPropagation(); app.updateMarking('${kanjiEscaped}', ${m === mk ? 0 : mk});" class="w-7 h-7 rounded-lg flex items-center justify-center text-sm ${m === mk ? MARKING_CATEGORIES[mk].color + ' ring-2 ring-gray-400' : 'bg-white/50 hover:bg-white'}">
+                      <button ${m === HELD_MARKING ? 'disabled title="Legacy marking retained"' : ''} onclick="event.stopPropagation(); app.updateMarking('${kanjiEscaped}', ${m === mk ? 0 : mk});" class="w-7 h-7 rounded-lg flex items-center justify-center text-sm ${m === mk ? MARKING_CATEGORIES[mk].color + ' ring-2 ring-gray-400' : 'bg-white/50 hover:bg-white'}">
                         ${MARKING_CATEGORIES[mk].icon}
                       </button>
                     `).join('')}
@@ -676,7 +696,7 @@
                 <span class="px-2 py-1 ${lc.bg} text-white text-xs rounded-full">${w.level}</span>
                 <div class="flex gap-1">
                   ${[1,2,3,4,5].map(mk => `
-                    <button onclick="event.stopPropagation(); app.updateMarking('${kanjiEscaped}', ${m === mk ? 0 : mk});" class="w-8 h-8 rounded-xl ${m === mk ? MARKING_CATEGORIES[mk].color + ' ring-2 ring-gray-400' : 'bg-gray-100 hover:bg-gray-200'}">
+                    <button ${m === HELD_MARKING ? 'disabled title="Legacy marking retained"' : ''} onclick="event.stopPropagation(); app.updateMarking('${kanjiEscaped}', ${m === mk ? 0 : mk});" class="w-8 h-8 rounded-xl ${m === mk ? MARKING_CATEGORIES[mk].color + ' ring-2 ring-gray-400' : 'bg-gray-100 hover:bg-gray-200'}">
                       ${MARKING_CATEGORIES[mk].icon}
                     </button>
                   `).join('')}
@@ -741,8 +761,8 @@
                 <div>
                   <h3 class="text-sm font-medium text-gray-500 mb-2">Mark as</h3>
                   <div class="grid grid-cols-2 gap-2">
-                    ${Object.entries(MARKING_CATEGORIES).map(([k, v]) => `
-                      <button onclick="app.updateMarking('${kanjiEscaped}', ${parseInt(k)}); app.selectedWord = app.data.find(x => x.kanji === '${kanjiEscaped}');" class="p-2.5 rounded-xl text-left text-sm ${m === parseInt(k) ? v.color + ' ring-2 ring-gray-400' : 'bg-gray-100 hover:bg-gray-200'}">
+                    ${Object.entries(MARKING_CATEGORIES).filter(([k])=>standardMarking(Number(k))).map(([k, v]) => `
+                      <button ${m === HELD_MARKING ? 'disabled title="Legacy marking retained"' : ''} onclick="app.updateMarking('${kanjiEscaped}', ${parseInt(k)}); app.selectedWord = app.data.find(x => x.kanji === '${kanjiEscaped}');" class="p-2.5 rounded-xl text-left text-sm ${m === parseInt(k) ? v.color + ' ring-2 ring-gray-400' : 'bg-gray-100 hover:bg-gray-200'}">
                         ${v.icon} ${v.label}
                       </button>
                     `).join('')}

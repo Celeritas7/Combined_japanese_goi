@@ -475,3 +475,67 @@ test('account change during a later marking page never publishes earlier private
   assert.equal((f.app.vocabulary||f.app.data).length,0);
   assert.equal(f.calls.filter(c=>c.init.method==='POST').length,0);
 });
+
+test('unsupported historical marking is preserved and held without losing the complete collection', async () => {
+  for (const original of [null, -1, 6, 'legacy']) {
+    const f=fixture();
+    const vocab=[
+      {id:1,kanji:'試',hiragana:'し',level:'N2',page_no:12},
+      {id:2,kanji:'旧',hiragana:'きゅう',level:'N2',page_no:12},
+      {id:3,kanji:'未',hiragana:'み',level:'N2',page_no:12}
+    ];
+    const marks=[{user_id:A,kanji:'試',marking:2},{user_id:A,kanji:'旧',marking:original},
+      {user_id:A,kanji:'未',marking:0},{user_id:A,kanji:'別',marking:4}];
+    f.reply(async (url,init)=>{
+      const u=new URL(url),table=u.pathname.split('/').at(-1);
+      if(init.method==='POST') return counted([JSON.parse(init.body)]);
+      if(init.method==='DELETE') return counted([]);
+      if(table===wordTable) return counted(vocab);
+      if(table===markingTable) return counted(marks);
+      return counted([]);
+    });
+    await f.app.loadAllData();
+    assert.equal(f.app.user?.id,A);
+    assert.equal((f.app.vocabulary||f.app.data).length,3);
+    assert.equal(Object.keys(f.app.markings).length,4);
+    assert.equal(f.app.markings['旧'],original);
+    assert.equal(f.app.markings['未'],0);
+    assert.equal(f.app.markings['別'],4);
+    assert.equal(f.app.getMarking(vocab[1]),6);
+    assert.equal(f.app.getMarking(vocab[2]),0);
+    const stats=japanese?f.app.getStatsByLevel('ALL'):f.app.getStats();
+    assert.equal(stats.byMark[6],1);
+    assert.equal(stats.byMark[0],1);
+    const before=f.calls.length;
+    await f.app.updateMarking('旧',0);
+    await f.app.updateMarking('旧',4);
+    await f.app.updateMarking('試',6);
+    assert.equal(f.calls.length,before);
+    assert.equal(f.pending(A).length,0);
+    assert.equal(f.app.markings['旧'],original);
+    assert.match(f.app.accessMessage,/Legacy marking/);
+    await f.app.updateMarking('試',3);
+    assert.equal(f.app.markings['試'],3);
+    assert.equal(f.app.markings['旧'],original);
+    assert.equal(f.calls.filter(c=>c.init.method==='POST').length,1);
+    assert.equal(f.calls.filter(c=>c.init.method==='DELETE').length,0);
+    f.change(B);
+    assert.deepEqual(Object.keys(f.app.markings),[]);
+  }
+});
+
+test('malformed marking records still fail closed rather than becoming legacy holds',async()=>{
+  for(const row of [{user_id:A,kanji:'試'}, {user_id:A,kanji:'試',marking:{}}, {user_id:B,kanji:'試',marking:6}]){
+    const f=fixture();
+    f.reply(async url=>{
+      const table=new URL(url).pathname.split('/').at(-1);
+      if(table===wordTable)return counted([{id:1,kanji:'試',level:'N2',page_no:12}]);
+      if(table===markingTable)return counted([row]);
+      return counted([]);
+    });
+    await f.app.loadAllData();
+    assert.equal(f.app.user,null);
+    assert.deepEqual(Object.keys(f.app.markings),[]);
+    assert.equal((f.app.vocabulary||f.app.data).length,0);
+  }
+});
