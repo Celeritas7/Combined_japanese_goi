@@ -72,3 +72,9 @@ read step, exact original request shape, held old-profile retries, corrupt
 intent/acknowledgement preservation, and unloaded/unknown-word write denial.
 All Auth and HTTP are fictional. No production route is changed by the
 candidate or its tests.
+
+## Complete retained vocabulary and marking reads
+
+The retained archive review reported 4,159 prefixed vocabulary rows and 3,753 original-owner marking rows, including unmatched keys. The previous single marking request could silently stop at a gateway limit. The candidate now requires exact visible counts on every page, advances by the actual returned size (not a guessed server limit), checks unique vocabulary IDs and marking keys, validates the returned marking owner and original 0–5 scale, and publishes only the complete verified result. An unmatched marking and an explicit zero remain present; no mark is deleted, reassigned or filtered out just because its vocabulary key is absent. Missing count headers, repeated keys, count drift, malformed ownership or premature empty pages hold the entire load rather than claiming that progress is missing. The actual-source fixture exercises the retained structural counts with fictional data and a lower server page cap, invalid pages and a late account change.
+
+The original marking mutation, retained intent storage, and route selection are unchanged. The legacy profile remains the sole active profile; prefixed compatibility is still fixture-only and semantic equivalence is not established. Exact counts and duplicate detection do not provide a database snapshot under concurrent edits, prove all owner-visible rows against the actual catalog, or authorize production publication. Actual hosted PostgREST count behavior, legacy ownership, dataset semantics and installation remain HOLD. No hosted read/write was performed.

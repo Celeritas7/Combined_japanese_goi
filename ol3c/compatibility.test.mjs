@@ -13,6 +13,9 @@ const markingTable = japanese ? 'japanese_user_markings' : 'user_markings';
 const A = '10000000-0000-4000-8000-000000000001';
 const B = '10000000-0000-4000-8000-000000000002';
 const user = id => ({ id, email_confirmed_at: '2026-01-01', is_anonymous: false });
+const counted = (rows,total=rows.length) => new Response(JSON.stringify(rows), {
+  headers:{'content-range':rows.length?`0-${rows.length-1}/${total}`:`*/${total}`}
+});
 class MemoryStorage {
   values = new Map();
   get length() { return this.values.size; }
@@ -40,8 +43,8 @@ function fixture(storage = new MemoryStorage(), profile = LEGACY_GOI_ROUTES) {
       const table = new URL(url).pathname.split('/').at(-1);
       const rows = init.method === 'POST' ? [JSON.parse(init.body)] : init.method === 'DELETE' ? [] :
         table === (japanese ? wordTable : profile.vocabulary) ? [{ id: 1, kanji: '試', hiragana: 'し', page_no: 12 }] :
-        table === (japanese ? markingTable : profile.markings) ? [{ kanji: '試', marking: 2 }] : [];
-      return new Response(JSON.stringify(rows));
+        table === (japanese ? markingTable : profile.markings) ? [{ user_id: A, kanji: '試', marking: 2 }] : [];
+      return counted(rows);
     } });
   const source = [...html.matchAll(/<script type="module">([\s\S]*?)<\/script>/g)][0][1]
     .replace(/import \{ createLegacyAccess \} from '[^']+';/, '')
@@ -341,7 +344,7 @@ test('missing original vocabulary or marking relation does not retry under anoth
     const f = fixture();
     f.reply(async url => new URL(url).pathname.endsWith('/' + missing)
       ? new Response(null, { status: 404 })
-      : new Response(JSON.stringify([{ id: 1, kanji: '試', page_no: 12 }])));
+      : counted([{ id: 1, kanji: '試', page_no: 12 }]));
     await f.app.loadAllData();
     assert.equal(f.app.user, null); assert.equal(f.app.dataLoaded, false);
     assert.equal(f.app.data.length, 0);
@@ -398,4 +401,77 @@ test('an unknown word or incomplete collection cannot dispatch a marking', async
   f.app.dataLoaded = false;
   await f.app.updateMarking('試', 4);
   assert.equal(f.calls.length, before);
+});
+
+test('complete actual collection retains every marking, including unmatched and zero, below a server page cap', async () => {
+  const f = fixture();
+  const vocab = Array.from({length:4159}, (_,i)=>({id:i+1,kanji:'語'+i,page_no:12}));
+  const marks = Array.from({length:3753}, (_,i)=>({user_id:A,kanji:i===3752?'未対応':'語'+i,marking:i%6}));
+  f.reply(async (url,init)=>{
+    const u=new URL(url),p=u.searchParams,table=u.pathname.split('/').at(-1);
+    if (table===wordTable||table===markingTable) {
+      const rows=table===wordTable?vocab:marks;
+      const offset=Number(p.get('offset')),limit=Number(p.get('limit'));
+      assert.equal(init.headers.Prefer,'count=exact');
+      assert.equal(p.get('order'),table===wordTable?'id.asc':'kanji.asc');
+      if(table===markingTable) {
+        assert.equal(p.get('user_id'),'eq.'+A);
+        assert.equal(p.get('select'),'user_id,kanji,marking');
+      }
+      return counted(rows.slice(offset,offset+Math.min(137,limit)),rows.length);
+    }
+    return new Response('[]');
+  });
+  await f.app.loadAllData();
+  assert.equal(f.app.user?.id,A);
+  assert.equal((f.app.vocabulary||f.app.data).length,4159);
+  assert.equal(Object.keys(f.app.markings).length,3753);
+  assert.equal(f.app.markings['未対応'],3752%6);
+  assert.equal(f.app.markings['語0'],0);
+  assert.equal(f.verifies.length,1);
+  assert.ok(f.calls.filter(c=>new URL(c.url).pathname.endsWith('/'+markingTable)).length>7);
+  assert.equal(f.calls.filter(c=>c.init.method==='POST').length,0);
+});
+
+test('missing counts, duplicate keys, count drift, invalid owner and premature end hold the whole marking load', async () => {
+  for (const mode of ['count','duplicate','drift','owner','empty']) {
+    const f=fixture();
+    const original={user_id:A,kanji:'試',marking:2};
+    f.reply(async (url)=>{
+      const u=new URL(url),table=u.pathname.split('/').at(-1);
+      if(table===wordTable)return counted([{id:1,kanji:'試',page_no:12}]);
+      if(table!==markingTable)return new Response('[]');
+      if(mode==='count')return new Response(JSON.stringify([original]));
+      if(mode==='owner')return counted([{...original,user_id:B}]);
+      const offset=Number(u.searchParams.get('offset'));
+      if(offset===0)return counted([original],2);
+      if(mode==='drift')return counted([{...original,kanji:'別'}],3);
+      if(mode==='empty')return counted([],2);
+      return counted([original],2);
+    });
+    await f.app.loadAllData();
+    assert.equal(f.app.user,null,mode);
+    assert.equal((f.app.vocabulary||f.app.data).length,0,mode);
+    assert.deepEqual(Object.keys(f.app.markings),[],mode);
+    const n=f.calls.length;
+    await f.app.updateMarking('試',4);
+    assert.equal(f.calls.length,n,mode);
+  }
+});
+
+test('account change during a later marking page never publishes earlier private pages', async () => {
+  const f=fixture();
+  f.reply(async url=>{
+    const u=new URL(url),table=u.pathname.split('/').at(-1);
+    if(table===wordTable)return counted([{id:1,kanji:'試',page_no:12}]);
+    if(table!==markingTable)return new Response('[]');
+    if(u.searchParams.get('offset')==='0')return counted([{user_id:A,kanji:'試',marking:2}],2);
+    f.change(B);
+    return counted([{user_id:A,kanji:'別',marking:3}],2);
+  });
+  await f.app.loadAllData();
+  assert.equal(f.app.user,null);
+  assert.equal(Object.keys(f.app.markings).length,0);
+  assert.equal((f.app.vocabulary||f.app.data).length,0);
+  assert.equal(f.calls.filter(c=>c.init.method==='POST').length,0);
 });

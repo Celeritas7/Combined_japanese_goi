@@ -86,6 +86,40 @@
     }
     
     // ===== MAIN APP =====
+
+    // Require exact visible row counts on every page, not a short-page guess.
+    // Advance by the number actually returned (the gateway may cap the limit).
+    // A missing count, duplicate key, owner mismatch or count drift is a hold,
+    // never an empty/default marking collection. This is not a DB snapshot.
+    async function readCompleteStudyPages(scope, table, {select, order, filter='', identify}) {
+      const rows = [], keys = new Set();
+      let expected = null;
+      const invalid = () => { throw Object.assign(Error('Study collection is incomplete; retry the verified load.'), {code:'TECHNICAL_COLLECTION_INCOMPLETE'}); };
+      for (;;) {
+        const {data, total} = await scope.request(table, {
+          query: `select=${select}&order=${order}${filter}&offset=${rows.length}&limit=500`,
+          prefer: 'count=exact'
+        });
+        if (!Number.isSafeInteger(total) || total < 0 || total > 100000 ||
+            (expected !== null && total !== expected) || !Array.isArray(data) ||
+            data.length > 500 || rows.length + data.length > total) invalid();
+        expected = total;
+        for (const row of data) {
+          const key = identify(row);
+          if (typeof key !== 'string' || !key || keys.has(key)) invalid();
+          keys.add(key); rows.push(row);
+        }
+        if (rows.length === expected) return rows;
+        if (!data.length) invalid();
+      }
+    }
+    const studyVocabularyKey = row => row &&
+      (Number.isSafeInteger(row.id) || typeof row.id === 'string' && row.id.length > 0)
+        ? String(row.id) : null;
+    const studyMarkingKey = (row, owner) => row && row.user_id === owner &&
+      typeof row.kanji === 'string' && row.kanji.length > 0 &&
+      Number.isInteger(row.marking) && row.marking >= 0 && row.marking <= 5 ? row.kanji : null;
+
     class JLPTVocabApp {
       constructor() {
         this.user = null;
@@ -153,14 +187,11 @@
         this.syncing = true;
         try {
           const result = await access.run(this.user?.id || null, async scope => {
-            let rows = [];
-            for (let offset = 0;; offset += 1000) {
-              const { data } = await scope.request(goiRoutes.vocabulary, { query: `select=*&order=id&offset=${offset}&limit=1000` });
-              rows.push(...data);
-              if (data.length < 1000) break;
-            }
-            const { data: markings } = await scope.request(goiRoutes.markings, {
-              query: `select=kanji,marking&user_id=eq.${scope.uid}` });
+            const rows = await readCompleteStudyPages(scope, goiRoutes.vocabulary, {
+              select:'*',order:'id.asc',identify:studyVocabularyKey });
+            const markings = await readCompleteStudyPages(scope, goiRoutes.markings, {
+              select:'user_id,kanji,marking',order:'kanji.asc',filter:`&user_id=eq.${scope.uid}`,
+              identify:row=>studyMarkingKey(row,scope.uid) });
             return { rows, markings };
           });
           if (!result.current() || epoch !== this.accessEpoch || this.technicalPaused) return;
@@ -171,7 +202,13 @@
           this.markings = Object.fromEntries(result.value.markings.map(row => [row.kanji, row.marking]));
           this.dataLoaded = true; this.accessMessage = '';
         } catch (error) {
-          if (epoch === this.accessEpoch) this.holdTechnical(error);
+          if (epoch === this.accessEpoch) {
+            this.holdTechnical(error);
+            if(error.code==='TECHNICAL_COLLECTION_INCOMPLETE') {
+              this.accessMessage='The complete study collection could not be verified. Retry loading; existing records and pending edits are unchanged.';
+              this.render();
+            }
+          }
         } finally {
           if (epoch === this.accessEpoch) { this.loading = false; this.syncing = false; this.render(); }
         }
